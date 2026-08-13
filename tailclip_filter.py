@@ -1,72 +1,39 @@
 #!/usr/bin/env python3
 """
-tailclip_filter.py v2.5 Rhys Parry r.parry@uq.edu.au
+tailclip_filter.py v2.6  (strand-aware fix of v2.5)
 
-Separates reads based on 3'-end soft- or hard-clipping and classifies non-template additions (NTAs)
-as mono-, di-, tri-, tetra-, or longer nucleotide tails. Uses reference genome to determine if the clipped bases
-match the genome or are likely non-template additions.
+Edits from v2.5
+----------------------
+v2.5 decided everything from cig[-1] (the LAST CIGAR operation) and from seq[-clip_len:] (the RIGHT end of SEQ). Both of those are in REFERENCE orientation, not read orientation.
+For a reverse-strand alignment, the read runs right-to-left along the genome:
+    genome  ---------------------------------->
+    fwd read      [====aligned====]TTT   <- 3' tail is the LAST cigar op
+    rev read   AAA[====aligned====]      <- 3' tail is the FIRST cigar op
+
+Consequences in v2.5:
+  1. Reverse reads carrying a real 3' NTA had that tail at cig[0], so cig[-1] was not a clip, and they were written to noClip.bam. -> noClip.bam was full of NTA reads.
+  2. Reverse reads that DID reach the classifier were measured at the wrong end: seq[-clip_len:] is their 5' end, and ref.fetch(reference_end, ...) is the genome past their 5' end. The reverse_complement() afterwards flipped sequence that had already been taken from the wrong end.
+
+LIMITATIONS for future Rhys
+----------------------------------------------------
+This script detects NTAs only as SOFT CLIPS. If your BAM is end-to-end aligned (bowtie2 default, bwa, etc.) a short NTA usually appears as terminal MISMATCHES, not a clip -- there is no clip, so the read goes to noClip.bam even though it carries an addition. Use --local, or add the MD-tag fallback
+(see parse_md_terminal below, which is provided but off by default).
 
 USAGE:
-    tailclip_filter.py <input.bam> <noClip.bam> <withClip.bam> <reference.fa> [output_prefix]
-
-INPUTS:
-    - <input.bam>:        BAM file mapped using local alignment (e.g., Bowtie2 --local)
-    - <noClip.bam>:       Output BAM for reads without 3'-end soft/hard clipping
-    - <withClip.bam>:     Output BAM for reads with 3'-end soft/hard clipping
-    - <reference.fa>:     Reference genome in FASTA format (must be indexed with `samtools faidx`)
-    - [output_prefix]:    Optional output prefix for the TSV file and plots (default: withClip.bam)
+    tailclip_filter.py <input.bam> <noClip.bam> <withClip.bam> <reference.fa> [output_prefix] [--use-md]
 
 REQUIREMENTS:
-    - BAM file must be aligned to the same reference FASTA file provided as input
-    - Reference FASTA **must be indexed** (i.e., `<reference.fa>.fai` must exist)
-    - For multi-sequence FASTA files, lack of an index will cause failures or incorrect results
-
-OUTPUT:
-    - Summary to stderr
-    - TSV file with counts of mono-, di-, tri-, tetra-nucleotide NTAs and totals
-    - Plots in SVG and PDF format:
-        • Combined proportional + bit score sequence logo (top: proportion, bottom: bit score)
-        • Proportional bar plot by type (for QC)
-
-DEPENDENCIES:
-    - pysam
-    - pandas
-    - matplotlib
-    - numpy
-    - logomaker >= 0.8
-
-LOGO PLOT NOTES:
-    - Sequence logo plots normalize bit scores per position using information content
-    - Positions start from 1, not 0
-    - Mono, Di, Tri, and Tetra logos shown side-by-side with relative widths (1:2:3:4)
-
-TOY EXAMPLES:
-    Reference: ...TCG
-
-    1. Read ends with soft-clip: G
-         - If ref = G → Not counted (could be templated)
-         - If ref != G → Counted as Mono-NTA
-
-    2. Read ends with GG
-         - Ref = CG → GG != CG → Counted as Di-NTA
-         - Ref = GG → GG == GG → Not counted (matches template)
-
-    3. Read ends with GTG, Ref = ATG:
-         - G (last) != A (ref) → mismatch
-         - T == T (ref)
-         - G == G (ref)
-         - → Counted as Tri-NTA (≥1 mismatch)
-
-    4. Read ends with ATG, Ref = ATG:
-         - All match → Not counted (potential templated match)
-         - Important note: Cannot distinguish NTA from perfect templated match
+    - reference FASTA indexed with `samtools faidx`
+    - BAM aligned to that same reference
 """
 
-
 import sys
+import re
 import pysam
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import logomaker as lm
 from collections import Counter
@@ -78,18 +45,112 @@ COLOR_SCHEME = {
     'A': '#FDB863',
     'C': '#5E3C99',
     'G': '#E66101',
-    'T': '#4393C3'
+    'T': '#4393C3',
 }
 
+
 def reverse_complement(seq):
-    complement = str.maketrans('ACGTN', 'TGCAN')
-    return seq.translate(complement)[::-1]
+    return seq.translate(str.maketrans('ACGTN', 'TGCAN'))[::-1]
+
+
+def parse_md_terminal(md, at_end=True):
+    """Number of terminal mismatches encoded at one end of an MD tag.
+
+    MD is a run-length of matches with mismatched REFERENCE bases inline, so a
+    mismatch sitting at the very end appears as <digits><BASE>0, and a run of
+    them as 0<B>0<B>0. A deletion (^) terminates the scan.
+    Only used when --use-md is passed.
+    """
+    if not md:
+        return 0
+    n = 0
+    if at_end:
+        i = len(md) - 1
+        if md[i] != '0':
+            return 0
+        i -= 1
+        while i >= 0 and md[i] in 'ACGTN':
+            n += 1
+            i -= 1
+            if i >= 0 and md[i] == '0':
+                i -= 1
+            else:
+                break
+    else:
+        if md[0] != '0':
+            return 0
+        i = 1
+        while i < len(md) and md[i] in 'ACGTN':
+            n += 1
+            i += 1
+            if i < len(md) and md[i] == '0':
+                i += 1
+            else:
+                break
+    return n
+
+
+def three_prime_clip(read, use_md=False):
+    """Return (clip_len, clip_op) for the read's 3' end, in READ orientation.
+
+    forward strand -> last CIGAR operation
+    reverse strand -> first CIGAR operation
+    """
+    cig = read.cigartuples or []
+    if not cig:
+        return 0, None
+    op, ln = (cig[0] if read.is_reverse else cig[-1])
+    if op in (4, 5):
+        return ln, op
+    if use_md:
+        try:
+            md = read.get_tag('MD')
+        except KeyError:
+            return 0, None
+        # MD is reference-oriented: the read's 3' end is the LEFT end of the
+        # alignment for reverse reads, so scan the opposite end of the tag.
+        n = parse_md_terminal(md, at_end=not read.is_reverse)
+        if n:
+            return n, 4   # treat as a soft-clip-equivalent tail
+    return 0, None
+
+
+def tail_and_reference(read, clip_len, ref):
+    """Tail bases and the matching genomic bases, both in READ orientation.
+
+    Returns (tail, ref_seq) with tail[-1] = outermost 3' base, or (None, None).
+    """
+    seq = read.query_sequence or ''
+    if clip_len < 1 or len(seq) < clip_len:
+        return None, None
+    chrom = read.reference_name
+
+    try:
+        if read.is_reverse:
+            # 3' end is the LEFT edge: clipped bases are the first clip_len of
+            # SEQ, and the genome continues to the LEFT of reference_start.
+            start = read.reference_start - clip_len
+            if start < 0:
+                return None, None
+            tail = reverse_complement(seq[:clip_len].upper())
+            ref_seq = reverse_complement(ref.fetch(chrom, start, read.reference_start).upper())
+        else:
+            # 3' end is the RIGHT edge.
+            tail = seq[-clip_len:].upper()
+            ref_seq = ref.fetch(chrom, read.reference_end,
+                                read.reference_end + clip_len).upper()
+    except (ValueError, IndexError, KeyError):
+        return None, None
+
+    if len(ref_seq) < clip_len or len(tail) < clip_len:
+        return None, None
+    return tail, ref_seq
+
 
 def get_logo_matrix(seqs, value_col='Proportion'):
-    seqs = [s for s in seqs if all(base in bases for base in s)]
+    seqs = [s for s in seqs if all(b in bases for b in s)]
     if not seqs:
         return pd.DataFrame(0.0, index=[], columns=bases)
-
     k = len(seqs[0])
     matrix = pd.DataFrame(0.0, index=np.arange(k), columns=bases)
     for s in seqs:
@@ -97,20 +158,19 @@ def get_logo_matrix(seqs, value_col='Proportion'):
             matrix.at[i, base] += 1
     matrix = matrix.div(matrix.sum(axis=1), axis=0).fillna(0)
     if value_col == 'BitScore':
-        entropy = - (matrix * np.log2(matrix + 1e-10)).sum(axis=1)
-        info_content = np.log2(4) - entropy
-        matrix = matrix.mul(info_content, axis=0)
+        entropy = -(matrix * np.log2(matrix + 1e-10)).sum(axis=1)
+        matrix = matrix.mul(np.log2(4) - entropy, axis=0)
     matrix.index = matrix.index.astype(int) + 1
     return matrix
+
 
 def plot_combined_logos(mono, di, tri, tetra, output_prefix):
     sets = [(mono, 'Mono', 1), (di, 'Di', 2), (tri, 'Tri', 3), (tetra, 'Tetra', 4)]
     widths = [1, 2, 3, 4]
-    total_width = sum(widths)
-    rel_widths = [w / total_width for w in widths]
+    rel = [w / sum(widths) for w in widths]
 
     fig = plt.figure(figsize=(14, 6))
-    gs = fig.add_gridspec(2, 4, width_ratios=rel_widths)
+    gs = fig.add_gridspec(2, 4, width_ratios=rel)
     axs = np.empty((2, 4), dtype=object)
     for i in range(2):
         for j in range(4):
@@ -121,21 +181,18 @@ def plot_combined_logos(mono, di, tri, tetra, output_prefix):
             axs[0, col].axis('off')
             axs[1, col].axis('off')
             continue
-        prop_mat = get_logo_matrix([s[:length] for s in seqs if len(s) >= length], value_col='Proportion')
-        bit_mat = get_logo_matrix([s[:length] for s in seqs if len(s) >= length], value_col='BitScore')
-        lm.Logo(prop_mat, ax=axs[0, col], color_scheme=COLOR_SCHEME)
-        lm.Logo(bit_mat, ax=axs[1, col], color_scheme=COLOR_SCHEME)
+        sub = [s[:length] for s in seqs if len(s) >= length]
+        lm.Logo(get_logo_matrix(sub, 'Proportion'), ax=axs[0, col], color_scheme=COLOR_SCHEME)
+        lm.Logo(get_logo_matrix(sub, 'BitScore'), ax=axs[1, col], color_scheme=COLOR_SCHEME)
         axs[0, col].set_title(f"{label}-NTA")
         axs[0, col].set_ylabel("Proportion")
         axs[1, col].set_ylabel("Bit Score")
         axs[1, col].set_xlabel("Position")
-        positions = [i + 1 for i in range(length)]
-        axs[0, col].set_xticks(positions)
-        axs[0, col].set_xticklabels([str(i) for i in positions])
-        axs[0, col].set_xlim(0.5, length + 0.5)
-        axs[1, col].set_xticks(positions)
-        axs[1, col].set_xticklabels([str(i) for i in positions])
-        axs[1, col].set_xlim(0.5, length + 0.5)
+        pos = list(range(1, length + 1))
+        for r in (0, 1):
+            axs[r, col].set_xticks(pos)
+            axs[r, col].set_xticklabels([str(p) for p in pos])
+            axs[r, col].set_xlim(0.5, length + 0.5)
 
     plt.tight_layout()
     fig.savefig(f"{output_prefix}_nta_combined_logo.svg")
@@ -144,114 +201,96 @@ def plot_combined_logos(mono, di, tri, tetra, output_prefix):
 
 
 def usage():
-    sys.stderr.write("""\nUsage: tailclip_filter.py <input.bam> <noClip.bam> <withClip.bam> <reference.fa> [output_prefix]\n""")
+    sys.stderr.write(
+        "\nUsage: tailclip_filter.py <input.bam> <noClip.bam> <withClip.bam> "
+        "<reference.fa> [output_prefix] [--use-md]\n")
     sys.exit(1)
 
-def process(input_bam, no_clip_bam, with_clip_bam, reference_fa, output_prefix):
+
+def process(input_bam, no_clip_bam, with_clip_bam, reference_fa, output_prefix, use_md=False):
     sam = pysam.AlignmentFile(input_bam, "rb")
     no_clip = pysam.AlignmentFile(no_clip_bam, "wb", template=sam)
     with_clip = pysam.AlignmentFile(with_clip_bam, "wb", template=sam)
     ref = FastaFile(reference_fa)
 
     mono, di, tri, tetra = [], [], [], []
-    mono_counts = Counter()
-    di_counts = Counter()
-    tri_counts = Counter()
-    tetra_counts = Counter()
+    counts = {1: Counter(), 2: Counter(), 3: Counter(), 4: Counter()}
+    buckets = {1: mono, 2: di, 3: tri, 4: tetra}
 
-    total, no_clip_count, with_clip_count = 0, 0, 0
+    total = no_clip_count = with_clip_count = 0
+    hard_clipped = templated = 0
+    by_strand = Counter()
 
     for read in sam.fetch(until_eof=True):
         if read.is_unmapped:
             continue
         total += 1
-        cig = read.cigartuples or []
-        if not cig or cig[-1][0] not in (4, 5):
+
+        clip_len, clip_op = three_prime_clip(read, use_md=use_md)
+
+        if not clip_len:
             no_clip.write(read)
             no_clip_count += 1
             continue
 
         with_clip.write(read)
         with_clip_count += 1
+        by_strand['rev' if read.is_reverse else 'fwd'] += 1
 
-        if cig[-1][0] != 4:
+        if clip_op == 5:            # hard clip: bases absent from SEQ
+            hard_clipped += 1
             continue
 
-        clip_len = cig[-1][1]
-        seq = read.query_sequence or ''
-        if clip_len < 1 or len(seq) < clip_len:
+        tail, ref_seq = tail_and_reference(read, clip_len, ref)
+        if tail is None:
             continue
 
-        tail = seq[-clip_len:].upper()
-        ref_start = read.reference_end
-        chrom = read.reference_name
+        k = min(4, clip_len)
+        # A tail is only an NTA if at least one of its bases disagrees with the
+        # genome; an exact match cannot be distinguished from templated sequence.
+        if any(tail[-i] != ref_seq[-i] for i in range(1, k + 1)):
+            motif = tail[-k:]
+            counts[k][motif] += 1
+            buckets[k].append(motif)
+        else:
+            templated += 1
 
-        try:
-            ref_seq = ref.fetch(chrom, ref_start, ref_start + clip_len).upper()
-            if len(ref_seq) < clip_len:
-                continue
-        except (ValueError, IndexError):
-            continue
+    sam.close(); no_clip.close(); with_clip.close()
 
-        if read.is_reverse:
-            tail = reverse_complement(tail)
-            ref_seq = reverse_complement(ref_seq)
+    w = sys.stderr.write
+    w(f"Total mapped reads : {total}\n")
+    w(f"No 3' clip         : {no_clip_count}\n")
+    w(f"With 3' clip       : {with_clip_count}"
+      f"  (fwd {by_strand['fwd']}, rev {by_strand['rev']})\n")
+    w(f"  hard-clipped     : {hard_clipped}  (no SEQ, not classified)\n")
+    w(f"  tail matches ref : {templated}  (cannot distinguish from templated)\n\n")
 
-        if clip_len == 1:
-            if tail[-1] != ref_seq[-1]:
-                mono_counts[tail[-1]] += 1
-                mono.append(tail[-1])
-
-        elif clip_len == 2:
-            if tail[-1] != ref_seq[-1] or tail[-2] != ref_seq[-2]:
-                di_counts[tail[-2:]] += 1
-                di.append(tail[-2:])
-
-        elif clip_len == 3:
-            mismatches = sum(tail[-i] != ref_seq[-i] for i in (1, 2, 3))
-            if mismatches >= 1:
-                tri_counts[tail[-3:]] += 1
-                tri.append(tail[-3:])
-
-        elif clip_len >= 4:
-            mismatches = sum(tail[-i] != ref_seq[-i] for i in (1, 2, 3, 4))
-            if mismatches >= 1:
-                tetra_counts[tail[-4:]] += 1
-                tetra.append(tail[-4:])
-
-    sys.stderr.write(f"Total mapped reads: {total}\n")
-    sys.stderr.write(f"No clip reads     : {no_clip_count}\n")
-    sys.stderr.write(f"Clipped reads     : {with_clip_count}\n\n")
-
-    mono_total = sum(mono_counts.values())
-    di_total = sum(di_counts.values())
-    tri_total = sum(tri_counts.values())
-    tetra_total = sum(tetra_counts.values())
-    all_total = mono_total + di_total + tri_total + tetra_total
+    totals = {k: sum(counts[k].values()) for k in (1, 2, 3, 4)}
+    for k, name in ((1, 'Mono'), (2, 'Di'), (3, 'Tri'), (4, 'Tetra')):
+        w(f"{name}-NTA: {totals[k]}\n")
 
     out_tsv = f"{output_prefix}_nta_counts.tsv"
     with open(out_tsv, "w") as out:
         out.write("Type\tSequence\tCount\n")
         for b in bases:
-            out.write(f"Mono\t{b}\t{mono_counts.get(b, 0)}\n")
-        for k, v in sorted(di_counts.items()):
-            out.write(f"Di\t{k}\t{v}\n")
-        for k, v in sorted(tri_counts.items()):
-            out.write(f"Tri\t{k}\t{v}\n")
-        for k, v in sorted(tetra_counts.items()):
-            out.write(f"Tetra\t{k}\t{v}\n")
-        out.write(f"\nTotal\tMono\t{mono_total}\n")
-        out.write(f"Total\tDi\t{di_total}\n")
-        out.write(f"Total\tTri\t{tri_total}\n")
-        out.write(f"Total\tTetra\t{tetra_total}\n")
-        out.write(f"Total\tAll\t{all_total}\n")
+            out.write(f"Mono\t{b}\t{counts[1].get(b, 0)}\n")
+        for k, name in ((2, 'Di'), (3, 'Tri'), (4, 'Tetra')):
+            for motif, v in sorted(counts[k].items()):
+                out.write(f"{name}\t{motif}\t{v}\n")
+        out.write("\n")
+        for k, name in ((1, 'Mono'), (2, 'Di'), (3, 'Tri'), (4, 'Tetra')):
+            out.write(f"Total\t{name}\t{totals[k]}\n")
+        out.write(f"Total\tAll\t{sum(totals.values())}\n")
 
-    sys.stderr.write(f"\nCounts written to TSV: {out_tsv}\n")
+    w(f"\nCounts written to TSV: {out_tsv}\n")
     plot_combined_logos(mono, di, tri, tetra, output_prefix)
 
-if __name__ == "__main__":
-    if len(sys.argv) not in (5, 6):
+
+if __name__ == '__main__':
+    argv = [a for a in sys.argv[1:] if a != '--use-md']
+    use_md = '--use-md' in sys.argv
+    if len(argv) not in (4, 5):
         usage()
-    input_bam, no_clip_bam, with_clip_bam, ref_fa = sys.argv[1:5]
-    prefix = sys.argv[5] if len(sys.argv) == 6 else with_clip_bam.rsplit('.', 1)[0]
-    process(input_bam, no_clip_bam, with_clip_bam, ref_fa, prefix)
+    input_bam, no_clip_bam, with_clip_bam, ref_fa = argv[:4]
+    prefix = argv[4] if len(argv) == 5 else with_clip_bam.rsplit('.', 1)[0]
+    process(input_bam, no_clip_bam, with_clip_bam, ref_fa, prefix, use_md=use_md)
