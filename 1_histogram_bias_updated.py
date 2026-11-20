@@ -1,3 +1,35 @@
+#!/usr/bin/env python3
+"""
+v0.1.1  Rhys Parry <r.parry@uq.edu.au>
+
+Takes a FASTQ (gzipped or not), computes:
+  • histogram of read lengths
+  • counts of first-base bias and last-base bias per length
+  • percentage of total reads for each of those counts
+  • counts per million (CPM) for lengths and first/last bases, normalised to
+    the total number of nonempty reads in the input FASTQ
+
+Outputs a TSV:
+  Length  Count  A_first ... T_last  A_first_pct ... T_last_pct
+          Count_CPM  A_first_CPM ... T_last_CPM
+"""
+
+import gzip
+import argparse
+from collections import Counter
+
+def open_fastq(path):
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt')
+    else:
+        return open(path, 'r')
+
+def main():
+    p = argparse.ArgumentParser(description="FASTQ first+last-base bias histogram")
+    p.add_argument('fastq', help="Input FASTQ file (can be .gz)")
+    args = p.parse_args()
+
+    # Counters
     hist = Counter()
     first = {b: Counter() for b in 'ACGT'}
     last  = {b: Counter() for b in 'ACGT'}
