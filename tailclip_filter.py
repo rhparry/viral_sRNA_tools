@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 tailclip_filter.py v2.6  (strand-aware fix of v2.5)
-
+I would reccomend the use of filter_nta.py which segments into 5' and or 3' NTA bams.
 Edits from v2.5
 ----------------------
 v2.5 decided everything from cig[-1] (the LAST CIGAR operation) and from seq[-clip_len:] (the RIGHT end of SEQ). Both of those are in REFERENCE orientation, not read orientation.
